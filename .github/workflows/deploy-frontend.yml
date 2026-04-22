@@ -1,0 +1,85 @@
+name: Deploy Frontend
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  ECR_REPOSITORY: rozgar24x7/dev/frontend
+  CONTAINER_NAME: rozgar24x7-frontend
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: build-image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          $imageUri = "$env:REGISTRY/${{ env.ECR_REPOSITORY }}:$env:IMAGE_TAG"
+          $latestUri = "$env:REGISTRY/${{ env.ECR_REPOSITORY }}:latest"
+          docker build -t $imageUri -t $latestUri .
+          docker push $imageUri
+          docker push $latestUri
+          "image_uri=$imageUri" >> $env:GITHUB_OUTPUT
+        shell: pwsh
+
+      - name: Deploy to EC2
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          IMAGE_URI: ${{ steps.build-image.outputs.image_uri }}
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          script_stop: true
+          envs: AWS_REGION,IMAGE_URI
+          script: |
+            aws ecr get-login-password --region "$AWS_REGION" | sudo docker login --username AWS --password-stdin "${IMAGE_URI%/*}"
+            sudo docker pull "$IMAGE_URI"
+            sudo docker stop rozgar24x7-frontend || true
+            sudo docker rm rozgar24x7-frontend || true
+            sudo docker run -d \
+              --name rozgar24x7-frontend \
+              --restart unless-stopped \
+              -p 80:80 \
+              "$IMAGE_URI"
